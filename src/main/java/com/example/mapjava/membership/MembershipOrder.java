@@ -14,6 +14,8 @@ public record MembershipOrder(
         Instant createdAt,
         Instant expiresAt,
         String transactionId,
-        Instant paidAt
+        Instant paidAt,
+        String productTitle,
+        Integer durationDays
 ) {
 }

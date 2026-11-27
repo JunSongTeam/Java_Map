@@ -22,8 +22,9 @@ public class JdbcMembershipOrderRepository extends JdbcRepositorySupport impleme
     public MembershipOrder save(MembershipOrder order) {
         jdbc.update(
                 "MERGE INTO membership_orders (order_id, user_id, product_id, payment_provider, status, "
-                        + "price_cents, currency, created_at, expires_at, transaction_id, paid_at) "
-                        + "KEY (order_id) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                        + "price_cents, currency, created_at, expires_at, transaction_id, paid_at, "
+                        + "product_title, duration_days) "
+                        + "KEY (order_id) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
                 order.orderId().toString(),
                 order.userId().toString(),
                 order.productId(),
@@ -34,7 +35,9 @@ public class JdbcMembershipOrderRepository extends JdbcRepositorySupport impleme
                 timestamp(order.createdAt()),
                 timestamp(order.expiresAt()),
                 order.transactionId(),
-                timestamp(order.paidAt())
+                timestamp(order.paidAt()),
+                order.productTitle(),
+                order.durationDays()
         );
         return order;
     }
@@ -43,7 +46,8 @@ public class JdbcMembershipOrderRepository extends JdbcRepositorySupport impleme
     public Optional<MembershipOrder> findById(UUID orderId) {
         return jdbc.query(
                 "SELECT order_id, user_id, product_id, payment_provider, status, price_cents, currency, "
-                        + "created_at, expires_at, transaction_id, paid_at FROM membership_orders WHERE order_id = ?",
+                        + "created_at, expires_at, transaction_id, paid_at, product_title, duration_days "
+                        + "FROM membership_orders WHERE order_id = ?",
                 this::map,
                 orderId.toString()
         ).stream().findFirst();
@@ -53,8 +57,8 @@ public class JdbcMembershipOrderRepository extends JdbcRepositorySupport impleme
     public Optional<MembershipOrder> findByTransactionId(String transactionId) {
         return jdbc.query(
                 "SELECT order_id, user_id, product_id, payment_provider, status, price_cents, currency, "
-                        + "created_at, expires_at, transaction_id, paid_at FROM membership_orders "
-                        + "WHERE transaction_id = ?",
+                        + "created_at, expires_at, transaction_id, paid_at, product_title, duration_days "
+                        + "FROM membership_orders WHERE transaction_id = ?",
                 this::map,
                 transactionId
         ).stream().findFirst();
@@ -72,7 +76,9 @@ public class JdbcMembershipOrderRepository extends JdbcRepositorySupport impleme
                 instant(resultSet.getTimestamp("created_at")),
                 instant(resultSet.getTimestamp("expires_at")),
                 resultSet.getString("transaction_id"),
-                instant(resultSet.getTimestamp("paid_at"))
+                instant(resultSet.getTimestamp("paid_at")),
+                resultSet.getString("product_title"),
+                resultSet.getObject("duration_days", Integer.class)
         );
     }
 }

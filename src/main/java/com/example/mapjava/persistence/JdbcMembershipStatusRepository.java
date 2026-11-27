@@ -18,6 +18,12 @@ public class JdbcMembershipStatusRepository extends JdbcRepositorySupport implem
     }
 
     @Override
+    public boolean lockUser(UUID userId) {
+        return !jdbc.queryForList("SELECT id FROM app_users WHERE id = ? FOR UPDATE", String.class,
+                userId.toString()).isEmpty();
+    }
+
+    @Override
     public Optional<MembershipStatus> findByUserId(UUID userId) {
         return jdbc.query(
                 "SELECT user_id, expires_at, updated_at FROM membership_status WHERE user_id = ?",

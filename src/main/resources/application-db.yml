@@ -8,3 +8,11 @@ spring:
     init:
       mode: always
       schema-locations: classpath:db/schema.sql
+
+server:
+  servlet:
+    session:
+      cookie:
+        name: MAPADMINSESSION
+        http-only: true
+        same-site: strict

@@ -69,6 +69,17 @@ CREATE TABLE IF NOT EXISTS membership_orders (
     paid_at TIMESTAMP NULL
 );
 
+ALTER TABLE membership_orders ADD COLUMN IF NOT EXISTS product_title VARCHAR(128);
+ALTER TABLE membership_orders ADD COLUMN IF NOT EXISTS duration_days INTEGER;
+
+CREATE TABLE IF NOT EXISTS membership_product_settings (
+    product_id VARCHAR(128) PRIMARY KEY,
+    title VARCHAR(128) NOT NULL,
+    description VARCHAR(500) NOT NULL,
+    duration_days INTEGER NOT NULL,
+    price_cents BIGINT NOT NULL
+);
+
 CREATE TABLE IF NOT EXISTS tracks (
     id VARCHAR(36) PRIMARY KEY,
     user_id VARCHAR(36) NOT NULL,
@@ -89,3 +100,18 @@ CREATE TABLE IF NOT EXISTS places (
     created_at TIMESTAMP NOT NULL,
     updated_at TIMESTAMP NOT NULL
 );
+
+CREATE TABLE IF NOT EXISTS admin_membership_recharges (
+    request_id VARCHAR(36) PRIMARY KEY,
+    user_id VARCHAR(36) NOT NULL,
+    days INTEGER NOT NULL,
+    reason VARCHAR(200) NOT NULL,
+    operator_name VARCHAR(100) NOT NULL,
+    previous_expires_at TIMESTAMP NULL,
+    expires_at TIMESTAMP NOT NULL,
+    created_at TIMESTAMP NOT NULL,
+    FOREIGN KEY (user_id) REFERENCES app_users(id)
+);
+
+CREATE INDEX IF NOT EXISTS idx_admin_recharges_user_date
+    ON admin_membership_recharges (user_id, created_at);

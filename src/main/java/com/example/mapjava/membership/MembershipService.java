@@ -1,14 +1,20 @@
 package com.example.mapjava.membership;
 
+import java.math.BigDecimal;
+import java.math.RoundingMode;
 import java.time.Clock;
 import java.time.Duration;
 import java.time.Instant;
 import java.time.temporal.ChronoUnit;
 import java.util.List;
+import java.util.Map;
+import java.util.Optional;
 import java.util.UUID;
 
 import com.example.mapjava.common.BadRequestException;
+import com.example.mapjava.membership.MembershipProductSettingsRepository.Settings;
 import org.springframework.stereotype.Service;
+import org.springframework.transaction.annotation.Transactional;
 
 @Service
 public class MembershipService {
@@ -83,22 +89,38 @@ public class MembershipService {
 
     private final MembershipOrderRepository orderRepository;
     private final MembershipStatusRepository statusRepository;
+    private final Optional<MembershipProductSettingsRepository> productSettingsRepository;
     private final Clock clock;
 
     public MembershipService(
             MembershipOrderRepository orderRepository,
             MembershipStatusRepository statusRepository,
+            Optional<MembershipProductSettingsRepository> productSettingsRepository,
             Clock clock
     ) {
         this.orderRepository = orderRepository;
         this.statusRepository = statusRepository;
+        this.productSettingsRepository = productSettingsRepository;
         this.clock = clock;
     }
 
     public List<MembershipProductResponse> products() {
+        Map<String, Settings> settings = productSettings();
         return PRODUCTS.stream()
+                .map(product -> applySettings(product, settings.get(product.productId())))
                 .map(this::toProductResponse)
                 .toList();
+    }
+
+    public MembershipProductResponse updateProduct(String productId, UpdateMembershipProductRequest request) {
+        MembershipProduct product = findDefaultProduct(productId);
+        String title = request.title().strip();
+        if (title.isEmpty()) {
+            throw new BadRequestException("请填写商品名称");
+        }
+        Settings settings = new Settings(title, request.description().strip(), request.durationDays(), request.priceCents());
+        productSettingsRepository.orElseThrow().save(product.productId(), settings);
+        return toProductResponse(applySettings(product, settings));
     }
 
     public MembershipStatusResponse status(UUID userId) {
@@ -107,7 +129,9 @@ public class MembershipService {
                 .orElseGet(() -> new MembershipStatusResponse(INACTIVE, null, false));
     }
 
+    @Transactional
     public void ensureReviewMembership(UUID userId) {
+        statusRepository.lockUser(userId);
         Instant now = Instant.now(clock);
         boolean active = statusRepository.findByUserId(userId)
                 .map(MembershipStatus::expiresAt)
@@ -136,13 +160,17 @@ public class MembershipService {
                 now,
                 now.plus(ORDER_TTL),
                 null,
-                null
+                null,
+                product.title(),
+                product.durationDays()
         );
 
         return toOrderResponse(orderRepository.save(order));
     }
 
+    @Transactional
     public MembershipOrderResponse verifyOrder(UUID userId, VerifyMembershipOrderRequest request) {
+        statusRepository.lockUser(userId);
         MembershipOrder order = orderRepository.findById(request.orderId())
                 .filter(found -> found.userId().equals(userId))
                 .orElseThrow(() -> new BadRequestException("订单不存在"));
@@ -163,8 +191,10 @@ public class MembershipService {
                     throw new BadRequestException("该支付凭证已被使用");
                 });
 
-        MembershipProduct product = findProduct(order.productId());
-        Instant memberExpiresAt = extendMembership(userId, product.durationDays(), now);
+        int durationDays = order.durationDays() == null
+                ? findDefaultProduct(order.productId()).durationDays()
+                : order.durationDays();
+        Instant memberExpiresAt = extendMembership(userId, durationDays, now);
         MembershipOrder paidOrder = new MembershipOrder(
                 order.orderId(),
                 order.userId(),
@@ -176,7 +206,9 @@ public class MembershipService {
                 order.createdAt(),
                 order.expiresAt(),
                 transactionId,
-                now
+                now,
+                order.productTitle(),
+                durationDays
         );
 
         orderRepository.save(paidOrder);
@@ -198,11 +230,13 @@ public class MembershipService {
     }
 
     private MembershipOrderResponse toOrderResponse(MembershipOrder order, MembershipStatusResponse status) {
-        MembershipProduct product = findProduct(order.productId());
+        String title = order.productTitle() == null
+                ? findDefaultProduct(order.productId()).title()
+                : order.productTitle();
         return new MembershipOrderResponse(
                 order.orderId(),
                 order.productId(),
-                product.title(),
+                title,
                 order.paymentProvider(),
                 order.status().name().toLowerCase(),
                 order.priceCents(),
@@ -243,7 +277,53 @@ public class MembershipService {
         );
     }
 
-    private static MembershipProduct findProduct(String productId) {
+    private Map<String, Settings> productSettings() {
+        return productSettingsRepository.map(MembershipProductSettingsRepository::findAll).orElseGet(Map::of);
+    }
+
+    private MembershipProduct findProduct(String productId) {
+        MembershipProduct product = findDefaultProduct(productId);
+        return applySettings(product, productSettings().get(product.productId()));
+    }
+
+    private static MembershipProduct applySettings(MembershipProduct product, Settings settings) {
+        if (settings == null) {
+            return product;
+        }
+
+        boolean priceChanged = settings.priceCents() != product.priceCents();
+        boolean durationChanged = settings.durationDays() != product.durationDays();
+        String price = priceChanged ? money(settings.priceCents()) : product.price();
+        String unitPrice = product.unitPrice();
+        if (priceChanged || durationChanged) {
+            long centsPerDay = BigDecimal.valueOf(settings.priceCents())
+                    .divide(BigDecimal.valueOf(settings.durationDays()), 0, RoundingMode.CEILING)
+                    .longValueExact();
+            unitPrice = money(centsPerDay) + "/天";
+        }
+
+        return new MembershipProduct(
+                product.productId(),
+                settings.title(),
+                settings.description(),
+                settings.durationDays(),
+                settings.priceCents(),
+                product.currency(),
+                product.appleProductId(),
+                settings.title(),
+                price,
+                priceChanged ? "" : product.originalPrice(),
+                unitPrice,
+                product.orderID(),
+                product.status()
+        );
+    }
+
+    private static String money(long cents) {
+        return "¥" + BigDecimal.valueOf(cents, 2).stripTrailingZeros().toPlainString();
+    }
+
+    private static MembershipProduct findDefaultProduct(String productId) {
         if (productId == null || productId.isBlank()) {
             throw new BadRequestException("会员商品不存在");
         }
