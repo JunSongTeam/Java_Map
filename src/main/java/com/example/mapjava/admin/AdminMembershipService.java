@@ -5,6 +5,8 @@ import java.sql.SQLException;
 import java.sql.Timestamp;
 import java.time.Clock;
 import java.time.Instant;
+import java.time.LocalDate;
+import java.time.ZoneId;
 import java.time.temporal.ChronoUnit;
 import java.util.ArrayList;
 import java.util.List;
@@ -25,6 +27,7 @@ import org.springframework.transaction.annotation.Transactional;
 public class AdminMembershipService {
 
     private static final int PAGE_SIZE = 15;
+    private static final ZoneId ADMIN_ZONE = ZoneId.of("Asia/Shanghai");
     private static final String USER_TABLES =
             " FROM app_users u LEFT JOIN membership_status m ON m.user_id = u.id";
     private static final String RECHARGE_ROWS = """
@@ -32,6 +35,43 @@ public class AdminMembershipService {
                    r.operator_name, r.previous_expires_at, r.expires_at, r.created_at
             FROM admin_membership_recharges r
             JOIN app_users u ON r.user_id = u.id
+            """;
+    private static final String ACTION_ROWS = """
+            SELECT a.request_id, a.user_id, u.display_name, u.phone, a.action, a.reason,
+                   a.operator_name, a.previous_expires_at, a.expires_at, a.created_at
+            FROM admin_membership_actions a
+            JOIN app_users u ON a.user_id = u.id
+            """;
+    private static final String EVENT_ROWS = """
+            SELECT id, user_id, display_name, phone, type, product_title, amount_cents, currency,
+                   days, status, transaction_id, reason, operator_name, previous_expires_at,
+                   expires_at, event_at
+            FROM (
+                SELECT o.order_id AS id, o.user_id, u.display_name, u.phone,
+                       'apple_iap' AS type,
+                       COALESCE(o.product_title, o.product_id) AS product_title,
+                       o.price_cents AS amount_cents, o.currency,
+                       o.duration_days AS days, LOWER(o.status) AS status,
+                       o.transaction_id, CAST(NULL AS VARCHAR(200)) AS reason,
+                       'Apple 内购' AS operator_name,
+                       CAST(NULL AS TIMESTAMP) AS previous_expires_at,
+                       CAST(NULL AS TIMESTAMP) AS expires_at,
+                       COALESCE(o.paid_at, o.created_at) AS event_at
+                FROM membership_orders o
+                JOIN app_users u ON o.user_id = u.id
+                WHERE o.status = 'PAID'
+                UNION ALL
+                SELECT r.request_id AS id, r.user_id, u.display_name, u.phone,
+                       'manual' AS type,
+                       '后台手动开通' AS product_title,
+                       CAST(0 AS BIGINT) AS amount_cents, 'CNY' AS currency,
+                       r.days, 'completed' AS status,
+                       CAST(NULL AS VARCHAR(256)) AS transaction_id, r.reason,
+                       r.operator_name,
+                       r.previous_expires_at, r.expires_at, r.created_at AS event_at
+                FROM admin_membership_recharges r
+                JOIN app_users u ON r.user_id = u.id
+            ) events
             """;
 
     private final NamedParameterJdbcTemplate jdbc;
@@ -76,7 +116,7 @@ public class AdminMembershipService {
 
         String where = filters.isEmpty() ? "" : " WHERE " + String.join(" AND ", filters);
         List<UserRow> rows = jdbc.query(
-                "SELECT u.id, u.display_name, u.phone, u.created_at, m.expires_at"
+                "SELECT u.id, u.display_name, u.phone, u.avatar_url, u.created_at, m.expires_at"
                         + USER_TABLES + where
                         + " ORDER BY u.created_at DESC, u.id LIMIT :limit OFFSET :offset",
                 parameters,
@@ -86,6 +126,7 @@ public class AdminMembershipService {
                             UUID.fromString(result.getString("id")),
                             result.getString("display_name"),
                             result.getString("phone"),
+                            result.getString("avatar_url"),
                             instant(result, "created_at"),
                             expiresAt,
                             membershipState(expiresAt, now)
@@ -96,22 +137,72 @@ public class AdminMembershipService {
         return new Page<>(rows, total, page, PAGE_SIZE);
     }
 
-    public Page<Recharge> recharges(UUID userId, int page) {
+    public RechargePage recharges(
+            UUID userId,
+            String query,
+            String type,
+            LocalDate from,
+            LocalDate to,
+            int page
+    ) {
+        String search = query == null ? "" : query.strip();
+        if (search.length() > 128) {
+            throw new BadRequestException("搜索内容过长");
+        }
+        if (!List.of("all", "apple_iap", "manual").contains(type)) {
+            throw new BadRequestException("未知充值类型");
+        }
+        if (from != null && to != null && from.isAfter(to)) {
+            throw new BadRequestException("开始日期不能晚于结束日期");
+        }
+
         MapSqlParameterSource parameters = pageParameters(page);
-        String where = "";
+        List<String> filters = new ArrayList<>();
         if (userId != null) {
             parameters.addValue("userId", userId.toString());
-            where = " WHERE r.user_id = :userId";
+            filters.add("user_id = :userId");
         }
-        List<Recharge> rows = jdbc.query(
-                RECHARGE_ROWS + where + " ORDER BY r.created_at DESC, r.request_id LIMIT :limit OFFSET :offset",
+        if (!search.isEmpty()) {
+            parameters.addValue("query", "%" + escapeLike(search.toLowerCase(java.util.Locale.ROOT)) + "%");
+            filters.add("(LOWER(display_name) LIKE :query ESCAPE '!'"
+                    + " OR phone LIKE :query ESCAPE '!' OR LOWER(user_id) LIKE :query ESCAPE '!')");
+        }
+        if (!"all".equals(type)) {
+            parameters.addValue("type", type);
+            filters.add("type = :type");
+        }
+        if (from != null) {
+            parameters.addValue("from", Timestamp.from(from.atStartOfDay(ADMIN_ZONE).toInstant()));
+            filters.add("event_at >= :from");
+        }
+        if (to != null) {
+            parameters.addValue("to", Timestamp.from(to.plusDays(1).atStartOfDay(ADMIN_ZONE).toInstant()));
+            filters.add("event_at < :to");
+        }
+        String where = filters.isEmpty() ? "" : " WHERE " + String.join(" AND ", filters);
+        List<RechargeEvent> rows = jdbc.query(
+                EVENT_ROWS + where + " ORDER BY event_at DESC, id LIMIT :limit OFFSET :offset",
                 parameters,
-                this::rechargeRow
+                this::eventRow
         );
-        long total = jdbc.queryForObject(
-                "SELECT COUNT(*) FROM admin_membership_recharges r" + where, parameters, Long.class
+        String eventTable = "(" + EVENT_ROWS + where + ") counted";
+        long total = jdbc.queryForObject("SELECT COUNT(*) FROM " + eventTable, parameters, Long.class);
+        long totalAmountCents = jdbc.queryForObject(
+                "SELECT COALESCE(SUM(amount_cents), 0) FROM " + eventTable, parameters, Long.class
         );
-        return new Page<>(rows, total, page, PAGE_SIZE);
+        long paidOrderCount = jdbc.queryForObject(
+                "SELECT COUNT(*) FROM " + eventTable + " WHERE type = 'apple_iap'", parameters, Long.class
+        );
+        long manualGrantCount = jdbc.queryForObject(
+                "SELECT COUNT(*) FROM " + eventTable + " WHERE type = 'manual'", parameters, Long.class
+        );
+        return new RechargePage(
+                rows,
+                total,
+                page,
+                PAGE_SIZE,
+                new RechargeSummary(totalAmountCents, paidOrderCount, manualGrantCount)
+        );
     }
 
     @Transactional
@@ -154,11 +245,65 @@ public class AdminMembershipService {
         return findRecharge(request.requestId());
     }
 
+    @Transactional
+    public MembershipAction disableMembership(
+            UUID userId,
+            AdminController.DisableMembershipRequest request,
+            String operator
+    ) {
+        if (!statusRepository.lockUser(userId)) {
+            throw new BadRequestException("用户不存在");
+        }
+
+        String reason = request.reason().strip();
+        MembershipAction existing = findAction(request.requestId());
+        if (existing != null) {
+            if (!existing.userId().equals(userId) || !"DISABLE".equals(existing.action())
+                    || !Objects.equals(existing.reason(), reason)) {
+                throw new BadRequestException("该操作请求已用于其他操作，请刷新后重试");
+            }
+            return existing;
+        }
+
+        Instant now = clock.instant().truncatedTo(ChronoUnit.MICROS);
+        Instant previous = statusRepository.findByUserId(userId)
+                .map(MembershipStatus::expiresAt)
+                .orElse(null);
+        if (previous != null) {
+            statusRepository.save(new MembershipStatus(userId, now, now));
+        }
+
+        jdbc.update("""
+                INSERT INTO admin_membership_actions
+                    (request_id, user_id, action, reason, operator_name,
+                     previous_expires_at, expires_at, created_at)
+                VALUES (:id, :userId, :action, :reason, :operator, :previous, :next, :now)
+                """,
+                new MapSqlParameterSource("id", request.requestId().toString())
+                        .addValue("userId", userId.toString())
+                        .addValue("action", "DISABLE")
+                        .addValue("reason", reason)
+                        .addValue("operator", operator)
+                        .addValue("previous", previous == null ? null : Timestamp.from(previous))
+                        .addValue("next", Timestamp.from(now))
+                        .addValue("now", Timestamp.from(now))
+        );
+        return findAction(request.requestId());
+    }
+
     private Recharge findRecharge(UUID id) {
         return jdbc.query(
                 RECHARGE_ROWS + " WHERE r.request_id = :id",
                 new MapSqlParameterSource("id", id.toString()),
                 this::rechargeRow
+        ).stream().findFirst().orElse(null);
+    }
+
+    private MembershipAction findAction(UUID id) {
+        return jdbc.query(
+                ACTION_ROWS + " WHERE a.request_id = :id",
+                new MapSqlParameterSource("id", id.toString()),
+                this::actionRow
         ).stream().findFirst().orElse(null);
     }
 
@@ -169,6 +314,42 @@ public class AdminMembershipService {
                 result.getString("display_name"),
                 result.getString("phone"),
                 result.getInt("days"),
+                result.getString("reason"),
+                result.getString("operator_name"),
+                instant(result, "previous_expires_at"),
+                instant(result, "expires_at"),
+                instant(result, "created_at")
+        );
+    }
+
+    private RechargeEvent eventRow(ResultSet result, int row) throws SQLException {
+        return new RechargeEvent(
+                UUID.fromString(result.getString("id")),
+                UUID.fromString(result.getString("user_id")),
+                result.getString("display_name"),
+                result.getString("phone"),
+                result.getString("type"),
+                result.getString("product_title"),
+                result.getLong("amount_cents"),
+                result.getString("currency"),
+                nullableInt(result, "days"),
+                result.getString("status"),
+                result.getString("transaction_id"),
+                result.getString("reason"),
+                result.getString("operator_name"),
+                instant(result, "previous_expires_at"),
+                instant(result, "expires_at"),
+                instant(result, "event_at")
+        );
+    }
+
+    private MembershipAction actionRow(ResultSet result, int row) throws SQLException {
+        return new MembershipAction(
+                UUID.fromString(result.getString("request_id")),
+                UUID.fromString(result.getString("user_id")),
+                result.getString("display_name"),
+                result.getString("phone"),
+                result.getString("action"),
                 result.getString("reason"),
                 result.getString("operator_name"),
                 instant(result, "previous_expires_at"),
@@ -200,14 +381,37 @@ public class AdminMembershipService {
         return timestamp == null ? null : timestamp.toInstant();
     }
 
+    private static Integer nullableInt(ResultSet result, String field) throws SQLException {
+        int value = result.getInt(field);
+        return result.wasNull() ? null : value;
+    }
+
     public record Page<T>(List<T> items, long total, int page, int pageSize) {}
 
+    public record RechargePage(
+            List<RechargeEvent> items, long total, int page, int pageSize, RechargeSummary summary
+    ) {}
+
+    public record RechargeSummary(long totalAmountCents, long paidOrderCount, long manualGrantCount) {}
+
     public record UserRow(
-            UUID id, String displayName, String phone, Instant createdAt, Instant expiresAt, String membership
+            UUID id, String displayName, String phone, String avatarUrl,
+            Instant createdAt, Instant expiresAt, String membership
     ) {}
 
     public record Recharge(
             UUID id, UUID userId, String displayName, String phone, int days, String reason, String operator,
+            Instant previousExpiresAt, Instant expiresAt, Instant createdAt
+    ) {}
+
+    public record RechargeEvent(
+            UUID id, UUID userId, String displayName, String phone, String type, String productTitle,
+            long amountCents, String currency, Integer days, String status, String transactionId,
+            String reason, String operator, Instant previousExpiresAt, Instant expiresAt, Instant createdAt
+    ) {}
+
+    public record MembershipAction(
+            UUID id, UUID userId, String displayName, String phone, String action, String reason, String operator,
             Instant previousExpiresAt, Instant expiresAt, Instant createdAt
     ) {}
 }

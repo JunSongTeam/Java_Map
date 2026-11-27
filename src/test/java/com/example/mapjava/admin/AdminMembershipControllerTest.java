@@ -54,6 +54,7 @@ class AdminMembershipControllerTest {
         var users = mvc.perform(get("/api/admin/users").session(session).param("q", "18500185000"))
                 .andExpect(status().isOk())
                 .andExpect(jsonPath("$.total").value(1))
+                .andExpect(jsonPath("$.items[0].avatarUrl").isNotEmpty())
                 .andExpect(jsonPath("$.items[0].membership").value("none"))
                 .andReturn();
         String userId = mapper.readTree(users.getResponse().getContentAsString()).get("items").get(0).get("id").asText();
@@ -70,8 +71,13 @@ class AdminMembershipControllerTest {
                 .andExpect(status().isOk())
                 .andExpect(jsonPath("$.memberStatus").value("active"))
                 .andExpect(jsonPath("$.memberExpiresAt").value(nextExpiry));
-        mvc.perform(get("/api/admin/recharges").session(session).param("userId", userId))
-                .andExpect(status().isOk()).andExpect(jsonPath("$.total").value(2));
+        mvc.perform(get("/api/admin/recharges").session(session).param("userId", userId).param("type", "manual"))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$.total").value(2))
+                .andExpect(jsonPath("$.summary.totalAmountCents").value(0))
+                .andExpect(jsonPath("$.summary.paidOrderCount").value(0))
+                .andExpect(jsonPath("$.summary.manualGrantCount").value(2))
+                .andExpect(jsonPath("$.items[0].type").value("manual"));
     }
 
     @Test
@@ -115,6 +121,40 @@ class AdminMembershipControllerTest {
         verifyOrder(legacyAuth, legacyOrderId, "周会员", 2800, 7);
         String newUser = loginApp("18800188000");
         verifyOrder(newUser, createOrder(newUser, "双周会员", 4250), "双周会员", 4250, 14);
+    }
+
+    @Test
+    void disablingMembershipEndsAccessAndKeepsAnAuditRecord() throws Exception {
+        String authorization = loginApp("18900189000");
+        var admin = loginAdmin();
+        var session = (MockHttpSession) admin.getRequest().getSession(false);
+        String csrf = mapper.readTree(admin.getResponse().getContentAsString()).get("csrfToken").asText();
+        var users = mvc.perform(get("/api/admin/users").session(session).param("q", "18900189000"))
+                .andExpect(status().isOk())
+                .andReturn();
+        String userId = mapper.readTree(users.getResponse().getContentAsString())
+                .get("items").get(0).get("id").asText();
+
+        String recharge = rechargeRequest(userId, 7);
+        recharge(session, csrf, recharge);
+        String disableRequest = """
+                {"requestId":"%s","reason":"客服关闭会员"}
+                """.formatted(UUID.randomUUID());
+
+        mvc.perform(post("/api/admin/users/%s/membership/disable".formatted(userId))
+                        .session(session).header("X-CSRF-Token", csrf)
+                        .contentType("application/json").content(disableRequest))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$.action").value("DISABLE"))
+                .andExpect(jsonPath("$.reason").value("客服关闭会员"));
+
+        mvc.perform(get("/api/membership/status").header("Authorization", authorization))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$.memberStatus").value("inactive"))
+                .andExpect(jsonPath("$.active").value(false));
+        mvc.perform(get("/api/admin/users").session(session).param("q", "18900189000"))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$.items[0].membership").value("expired"));
     }
 
     private String createOrder(String authorization, String title, int priceCents) throws Exception {

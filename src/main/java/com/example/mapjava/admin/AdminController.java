@@ -2,6 +2,7 @@ package com.example.mapjava.admin;
 
 import java.nio.charset.StandardCharsets;
 import java.security.MessageDigest;
+import java.time.LocalDate;
 import java.util.UUID;
 
 import com.example.mapjava.auth.UnauthorizedException;
@@ -19,6 +20,7 @@ import jakarta.validation.constraints.NotNull;
 import jakarta.validation.constraints.Size;
 import org.springframework.beans.factory.annotation.Value;
 import org.springframework.context.annotation.Profile;
+import org.springframework.format.annotation.DateTimeFormat;
 import org.springframework.http.HttpStatus;
 import org.springframework.web.bind.annotation.DeleteMapping;
 import org.springframework.web.bind.annotation.GetMapping;
@@ -115,13 +117,19 @@ public class AdminController {
     }
 
     @GetMapping("/recharges")
-    public AdminMembershipService.Page<AdminMembershipService.Recharge> recharges(
+    public AdminMembershipService.RechargePage recharges(
             HttpServletRequest request,
             @RequestParam(required = false) UUID userId,
+            @RequestParam(defaultValue = "") String q,
+            @RequestParam(defaultValue = "all") String type,
+            @DateTimeFormat(iso = DateTimeFormat.ISO.DATE)
+            @RequestParam(required = false) LocalDate from,
+            @DateTimeFormat(iso = DateTimeFormat.ISO.DATE)
+            @RequestParam(required = false) LocalDate to,
             @RequestParam(defaultValue = "1") int page
     ) {
         requireAdmin(request);
-        return service.recharges(userId, page);
+        return service.recharges(userId, q, type, from, to, page);
     }
 
     @PostMapping("/recharges")
@@ -132,6 +140,17 @@ public class AdminController {
     ) {
         AdminSession admin = requireCsrf(request, csrfToken);
         return service.recharge(recharge, admin.username());
+    }
+
+    @PostMapping("/users/{userId}/membership/disable")
+    public AdminMembershipService.MembershipAction disableMembership(
+            HttpServletRequest request,
+            @RequestHeader(value = CSRF_HEADER, required = false) String csrfToken,
+            @PathVariable UUID userId,
+            @Valid @RequestBody DisableMembershipRequest disable
+    ) {
+        AdminSession admin = requireCsrf(request, csrfToken);
+        return service.disableMembership(userId, disable, admin.username());
     }
 
     @PutMapping("/products/{productId}")
@@ -179,6 +198,11 @@ public class AdminController {
             @NotNull UUID requestId,
             @NotNull UUID userId,
             @Min(1) @Max(365) int days,
+            @NotBlank @Size(max = 200) String reason
+    ) {}
+
+    public record DisableMembershipRequest(
+            @NotNull UUID requestId,
             @NotBlank @Size(max = 200) String reason
     ) {}
 }

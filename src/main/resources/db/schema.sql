@@ -115,3 +115,18 @@ CREATE TABLE IF NOT EXISTS admin_membership_recharges (
 
 CREATE INDEX IF NOT EXISTS idx_admin_recharges_user_date
     ON admin_membership_recharges (user_id, created_at);
+
+CREATE TABLE IF NOT EXISTS admin_membership_actions (
+    request_id VARCHAR(36) PRIMARY KEY,
+    user_id VARCHAR(36) NOT NULL,
+    action VARCHAR(32) NOT NULL,
+    reason VARCHAR(200) NOT NULL,
+    operator_name VARCHAR(100) NOT NULL,
+    previous_expires_at TIMESTAMP NULL,
+    expires_at TIMESTAMP NOT NULL,
+    created_at TIMESTAMP NOT NULL,
+    FOREIGN KEY (user_id) REFERENCES app_users(id)
+);
+
+CREATE INDEX IF NOT EXISTS idx_admin_membership_actions_user_date
+    ON admin_membership_actions (user_id, created_at);
